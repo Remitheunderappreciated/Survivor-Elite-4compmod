@@ -4,10 +4,11 @@
 #include <sourcemod>
 #include <sdktools>
 
-#define PLUGIN_VERSION "1.4.0"
+#define PLUGIN_VERSION "1.5.0"
 #define FLAG_ONGROUND (1 << 0)
 #define LADDER_MODEL_LEN 64
-#define HULL_DIST 18.0      // how far the player's origin is kept from the ladder face
+#define HULL_DIST 18.0          // how far the player's origin is kept from the ladder face
+#define SIMPLE_PAD 8.0          // extra room around a prop's box when checking for func_simpleladder overlap
 
 public Plugin myinfo =
 {
@@ -115,6 +116,62 @@ bool IsLadderModel(const char[] model)
     return false;
 }
 
+// World-space axis-aligned box of an entity, from its origin, yaw and bounds.
+void GetEntWorldBox(int ent, float box[6])
+{
+    float org[3], ang[3], mins[3], maxs[3];
+    GetEntPropVector(ent, Prop_Data, "m_vecAbsOrigin", org);
+    GetEntPropVector(ent, Prop_Data, "m_angRotation", ang);
+    GetEntPropVector(ent, Prop_Send, "m_vecMins", mins);
+    GetEntPropVector(ent, Prop_Send, "m_vecMaxs", maxs);
+
+    float yaw = ang[1] * 0.01745329252;
+    float cs = Cosine(yaw);
+    float sn = Sine(yaw);
+
+    box[0] = 9999.0;  box[1] = 9999.0;  box[2] = 9999.0;
+    box[3] = -9999.0; box[4] = -9999.0; box[5] = -9999.0;
+
+    for (int xi = 0; xi < 2; xi++)
+    for (int yi = 0; yi < 2; yi++)
+    for (int zi = 0; zi < 2; zi++)
+    {
+        float x = (xi == 0) ? mins[0] : maxs[0];
+        float y = (yi == 0) ? mins[1] : maxs[1];
+        float z = (zi == 0) ? mins[2] : maxs[2];
+
+        float wx = org[0] + x * cs - y * sn;
+        float wy = org[1] + x * sn + y * cs;
+        float wz = org[2] + z;
+
+        if (wx < box[0]) box[0] = wx;
+        if (wy < box[1]) box[1] = wy;
+        if (wz < box[2]) box[2] = wz;
+        if (wx > box[3]) box[3] = wx;
+        if (wy > box[4]) box[4] = wy;
+        if (wz > box[5]) box[5] = wz;
+    }
+}
+
+// True if any func_simpleladder's box overlaps the given box (padded by SIMPLE_PAD).
+bool HasSimpleLadderInside(const float box[6])
+{
+    float lb[6];
+    int ent = -1;
+
+    while ((ent = FindEntityByClassname(ent, "func_simpleladder")) != -1)
+    {
+        GetEntWorldBox(ent, lb);
+
+        if (lb[0] > box[3] + SIMPLE_PAD || lb[3] < box[0] - SIMPLE_PAD) continue;
+        if (lb[1] > box[4] + SIMPLE_PAD || lb[4] < box[1] - SIMPLE_PAD) continue;
+        if (lb[2] > box[5] + SIMPLE_PAD || lb[5] < box[2] - SIMPLE_PAD) continue;
+
+        return true;
+    }
+    return false;
+}
+
 void ScanLadders()
 {
     g_Ladders.Clear();
@@ -140,6 +197,15 @@ void ScanLadders()
             // Skip props with no collision volume.
             if (maxs[0] - mins[0] <= 0.0 || maxs[1] - mins[1] <= 0.0 || maxs[2] - mins[2] <= 0.0)
                 continue;
+
+            // Skip props that already have an engine ladder inside them.
+            float propBox[6];
+            GetEntWorldBox(ent, propBox);
+            if (HasSimpleLadderInside(propBox))
+            {
+                LogMessage("[Ladder] Skipped %d: %s (func_simpleladder inside its collision box)", ent, model);
+                continue;
+            }
 
             float ladder[L_SIZE];
             ladder[L_OX] = org[0];

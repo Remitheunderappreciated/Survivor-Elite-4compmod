@@ -1,12 +1,13 @@
 // survivor_grab.sp
 // Makes L4D2 and L4D1 survivor bots grab weapons from their per-character preference list,
-// and switches their weapons for combat (melee, SMG, shotgun, magnum, sniper).
+// switch their weapons for combat (melee, SMG, shotgun, magnum, sniper), and spawn with
+// a starting loadout in versus.
 // Later entries in a list are higher priority. A bot goes for a nearby weapon
 // only if it is later on the list than the weapon it holds in the same slot.
 // Secondaries are checked first. An empty slot takes the first listed weapon
 // for that slot before any other. Bots cannot pick up guns that are not on their list.
-// Each bot takes at most one weapon from each map spawner, and a bot never goes back
-// for a weapon it dropped.
+// Each bot takes at most one weapon from each map spawner. When a bot swaps weapons,
+// the one it gives up is deleted, so it can't be picked back up.
 // Melee: Coach, Ellis, Louis and Bill can take any melee weapon (their own melee
 // entries come first, then the melee:* wildcard). Once a bot holds one melee, it
 // refuses every other melee. Zoey, Francis, Nick and Rochelle refuse all melee.
@@ -20,6 +21,8 @@
 //   Francis: shotgun (bucket 0) when 10+ common or a special within 350 units;
 //     magnum (bucket 1) when a special is 350 to MAGNUM_MAX units away.
 //   Otherwise the weapon goes back to bucket 0 when a mode ends.
+// Starting gear (versus only, on every round_start): each survivor bot gets the two
+// items for its character from g_sStart, after START_DELAY seconds. "w_<name>" is a melee.
 // Every grab attempt starts a short cooldown on its target. A failed equip extends it.
 // The game's own AI item choice is filtered through L4D2_OnFindScavengeItem, using the
 // same rules as the pickup hook. A blocked item is cleared from the AI's choice, so the
@@ -29,8 +32,7 @@
 // Melee weapons are matched by model or script name (knife, tonfa, golfclub, frying_pan),
 // because every melee shows as weapon_melee. Melee map spawners (weapon_melee_spawn) are
 // searched too, and the script name and model are copied onto the melee created from one.
-// Dropped and newly taken weapons are forced visible (EF_NODRAW cleared), and dropped
-// weapons are moved to the floor where the bot stood.
+// Dropped and newly taken weapons are forced visible (EF_NODRAW cleared).
 
 #include <sourcemod>
 #include <sdktools>
@@ -40,7 +42,7 @@
 #pragma semicolon 1
 #pragma newdecls required
 
-#define PLUGIN_VERSION   "2.5.0"
+#define PLUGIN_VERSION   "2.6.1"
 #define MAX_PREFS        8
 #define NAME_LEN         32
 #define MAX_ENTS         2048
@@ -57,6 +59,10 @@
 #define MELEE_PREFIX     "melee:"  // prefs starting with this match weapon_melee by model or script name
 #define NO_PREF          -1        // rank for empty slots or unlisted weapons (worse than any index)
 #define EF_NODRAW        32        // entity effect flag: entity is not drawn
+
+// Starting gear
+#define START_DELAY      2.0       // seconds after round_start before bots get their starting weapons
+#define START_ITEMS      2         // items per character (primary and secondary)
 
 // Combat settings
 #define COMBAT_INTERVAL  0.5       // how often (seconds) combat weapon switching is checked
@@ -91,6 +97,7 @@
 
 char  g_sPref[NUM_CHARS][MAX_PREFS][NAME_LEN];
 int   g_iPrefCount[NUM_CHARS];
+char  g_sStart[NUM_CHARS][START_ITEMS][NAME_LEN];  // starting items per character
 float g_fNextGrab[MAXPLAYERS + 1];
 float g_fNextReport;
 float g_fNextRefuseLog[MAXPLAYERS + 1];  // throttles refusal log lines per bot
@@ -126,7 +133,7 @@ public Plugin myinfo =
 {
     name        = "Survivor Bot Weapon Preferences",
     author      = "Workik",
-    description = "Survivor bots grab weapons from a per-character list and switch weapons in combat",
+    description = "Survivor bots grab weapons from a per-character list, switch weapons in combat, and spawn with starting gear in versus",
     version     = PLUGIN_VERSION,
     url         = ""
 };
@@ -134,6 +141,7 @@ public Plugin myinfo =
 public void OnPluginStart()
 {
     SetupPrefs();
+    SetupStartGear();
 
     g_cvRadius   = CreateConVar("sm_botgrab_radius", "600.0",
                                 "Max distance (units) a bot will look for a preferred weapon", FCVAR_NOTIFY, true, 0.0);
@@ -155,6 +163,8 @@ public void OnPluginStart()
 
     CreateTimer(g_cvInterval.FloatValue, Timer_BotGrab, _, TIMER_REPEAT);
     CreateTimer(COMBAT_INTERVAL, Timer_Combat, _, TIMER_REPEAT);
+
+    HookEvent("round_start", Event_RoundStart, EventHookMode_PostNoCopy);
 
     Dbg("plugin loaded, version %s", PLUGIN_VERSION);
     Dbg("search radius is %.0f units (sm_botgrab_radius)", g_cvRadius.FloatValue);
@@ -407,8 +417,8 @@ void FillAmmo(int client, int weapon, const char[] cls)
     }
 }
 
-// Clears the no-draw flag so a weapon is drawn. Used on weapons the bot takes and on
-// weapons it drops, which can otherwise end up invisible.
+// Clears the no-draw flag so a weapon is drawn. Used on weapons the bot takes,
+// which can otherwise end up invisible.
 void ShowWeapon(int ent)
 {
     if (!IsValidEntity(ent))
@@ -771,7 +781,8 @@ void EndWalkAway(int client)
     g_bWalking[client] = false;
 }
 
-// Drops what the bot holds in the weapon's slot, then equips the weapon.
+// Takes the weapon the bot holds in the target's slot and replaces it with the target.
+// The old weapon is deleted once the new one is equipped, so it can't be picked up again.
 // If the equip fails, the old weapon is restored and the target is left alone for a while.
 void GrabWeapon(int client, int ent)
 {
@@ -804,22 +815,14 @@ void GrabWeapon(int client, int ent)
     char newCls[NAME_LEN];
     GetEntityClassname(weapon, newCls, sizeof(newCls));
 
+    // Take the old weapon out of the bot's hands. It stays as an entity until the new one is equipped.
     int old = GetPlayerWeaponSlot(client, slot);
     if (old != -1)
     {
         char oldCls[NAME_LEN];
         GetEntityClassname(old, oldCls, sizeof(oldCls));
         RemovePlayerItem(client, old);
-
-        // Put the dropped weapon on the floor where the bot stands, and make sure it is drawn
-        float feet[3];
-        GetClientAbsOrigin(client, feet);
-        TeleportEntity(old, feet, NULL_VECTOR, NULL_VECTOR);
-        ShowWeapon(old);
-
-        if (old <= MAX_ENTS)
-            g_iDroppedBy[old] = client;  // this bot will not go back for it
-        Dbg("bot %N dropped %s (slot %d)", client, oldCls, slot);
+        Dbg("bot %N gives up %s (slot %d)", client, oldCls, slot);
     }
 
     EquipPlayerWeapon(client, weapon);
@@ -827,6 +830,10 @@ void GrabWeapon(int client, int ent)
     int held = FindHeldSlot(client, weapon);
     if (held != -1)
     {
+        // Delete the old weapon so the bot can't pick it back up
+        if (old != -1 && IsValidEntity(old))
+            RemoveEntity(old);
+
         ShowWeapon(weapon);
         FillAmmo(client, weapon, newCls);
 
@@ -955,6 +962,137 @@ public Action Hook_WeaponCanUse(int client, int weapon)
         return Plugin_Handled;
     }
     return Plugin_Continue;
+}
+
+// ---------- Starting gear (versus) ----------
+
+// Starting loadout from the patch file, per character. Bucket 0 item first, then bucket 1.
+// "w_<name>" is a melee weapon, and <name> is its melee script name.
+void SetupStartGear()
+{
+    // Francis
+    strcopy(g_sStart[CH_FRANCIS][0], NAME_LEN, "weapon_pumpshotgun");
+    strcopy(g_sStart[CH_FRANCIS][1], NAME_LEN, "weapon_pistol_magnum");
+
+    // Bill
+    strcopy(g_sStart[CH_BILL][0], NAME_LEN, "weapon_smg_mp5");
+    strcopy(g_sStart[CH_BILL][1], NAME_LEN, "w_knife");
+
+    // Louis
+    strcopy(g_sStart[CH_LOUIS][0], NAME_LEN, "weapon_smg_mp5");
+    strcopy(g_sStart[CH_LOUIS][1], NAME_LEN, "w_tonfa");
+
+    // Zoey
+    strcopy(g_sStart[CH_ZOEY][0], NAME_LEN, "weapon_sniper_scout");
+    strcopy(g_sStart[CH_ZOEY][1], NAME_LEN, "weapon_smg");
+
+    // Coach
+    strcopy(g_sStart[CH_COACH][0], NAME_LEN, "weapon_smg_mp5");
+    strcopy(g_sStart[CH_COACH][1], NAME_LEN, "w_golfclub");
+
+    // Rochelle
+    strcopy(g_sStart[CH_ROCHELLE][0], NAME_LEN, "weapon_sniper_scout");
+    strcopy(g_sStart[CH_ROCHELLE][1], NAME_LEN, "weapon_smg");
+
+    // Ellis
+    strcopy(g_sStart[CH_ELLIS][0], NAME_LEN, "weapon_pumpshotgun");
+    strcopy(g_sStart[CH_ELLIS][1], NAME_LEN, "w_frying_pan");
+
+    // Nick
+    strcopy(g_sStart[CH_NICK][0], NAME_LEN, "weapon_smg_mp5");
+    strcopy(g_sStart[CH_NICK][1], NAME_LEN, "weapon_pistol_magnum");
+}
+
+// True when the server is running a versus game mode (mp_gamemode contains "versus").
+bool IsVersus()
+{
+    ConVar cv = FindConVar("mp_gamemode");
+    if (cv == null)
+        return false;
+
+    char mode[NAME_LEN];
+    cv.GetString(mode, sizeof(mode));
+    return StrContains(mode, "versus") != -1;
+}
+
+// Replaces a bot's weapon in the item's slot with the starting item.
+// "w_<name>" creates a weapon_melee with melee_script_name <name>.
+void GiveStartItem(int client, const char[] item)
+{
+    int ent = -1;
+    char cls[NAME_LEN];
+
+    if (strncmp(item, "w_", 2) == 0)
+    {
+        strcopy(cls, sizeof(cls), "weapon_melee");
+        ent = CreateEntityByName("weapon_melee");
+        if (ent == -1)
+            return;
+        DispatchKeyValue(ent, "melee_script_name", item[2]);
+    }
+    else
+    {
+        strcopy(cls, sizeof(cls), item);
+        ent = CreateEntityByName(item);
+        if (ent == -1)
+            return;
+    }
+
+    DispatchSpawn(ent);
+
+    // Remove what the bot holds in this slot so the starting item replaces it
+    int slot = SlotForClass(cls);
+    int old = GetPlayerWeaponSlot(client, slot);
+    if (old != -1)
+    {
+        RemovePlayerItem(client, old);
+        RemoveEntity(old);
+    }
+
+    EquipPlayerWeapon(client, ent);
+
+    if (FindHeldSlot(client, ent) != -1)
+    {
+        ShowWeapon(ent);
+        FillAmmo(client, ent, cls);
+        Dbg("bot %N starts with %s (slot %d)", client, item, slot);
+    }
+    else
+    {
+        Dbg("bot %N failed to start with %s (slot %d)", client, item, slot);
+        RemoveEntity(ent);
+    }
+}
+
+// Gives every living survivor bot its starting loadout.
+public Action Timer_StartGear(Handle timer)
+{
+    if (!IsVersus())
+        return Plugin_Stop;
+
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        if (!IsClientInGame(client) || !IsFakeClient(client) || GetClientTeam(client) != 2 || !IsPlayerAlive(client))
+            continue;
+
+        int ch = GetCharIndex(client);
+        if (ch < 0)
+            continue;
+
+        for (int i = 0; i < START_ITEMS; i++)
+            GiveStartItem(client, g_sStart[ch][i]);
+    }
+
+    return Plugin_Stop;
+}
+
+// Round start (first round and every new round). Bots are not spawned yet, so the gear is given after a short delay.
+public void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
+{
+    if (!IsVersus())
+        return;
+
+    CreateTimer(START_DELAY, Timer_StartGear);
 }
 
 // ---------- Combat switching ----------

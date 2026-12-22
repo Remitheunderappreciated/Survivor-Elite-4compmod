@@ -1,0 +1,20 @@
+; --- duo tanks
+{
+    "classname" "trigger_multiple"
+    "targetname" "custom_tank_trigger"
+    "model" "*184"
+    "origin" "1608 1937 90"
+    "spawnflags" "1"
+    "StartDisabled" "0"
+    "wait" "-1"
+    "entireteam" "2"
+    "allowincap" "1"
+    "allowghost" "0"
+    "OnStartTouch" "custom_tank_spawn,SpawnZombie,,0,1"
+}
+{
+    "classname" "info_zombie_spawn"
+    "targetname" "custom_tank_spawn"
+    "origin" "1554 1054 50"
+    "population" "tank"
+}
